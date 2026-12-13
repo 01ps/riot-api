@@ -11,6 +11,8 @@ export function getLatestWindowTimestamp(
   return new Date(flooredMs).toISOString();
 }
 
+const dateFormatters = new Map<string, Intl.DateTimeFormat>();
+
 export function formatMatchDateTime(
   isoString: string,
   locale = "pt-BR",
@@ -21,13 +23,18 @@ export function formatMatchDateTime(
   }
 
   try {
-    return new Intl.DateTimeFormat(locale, {
-      day: "2-digit",
-      month: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(date);
+    let formatter = dateFormatters.get(locale);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat(locale, {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      });
+      dateFormatters.set(locale, formatter);
+    }
+    return formatter.format(date);
   } catch {
     return isoString;
   }

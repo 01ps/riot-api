@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -24,30 +24,16 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import {
-  DEFAULT_DDRAGON_VERSION,
-  getLatestDDragonVersion,
-} from "@/services/ddragon";
-import {
-  getEventDetails,
-  getLiveGameSnapshot,
-  selectDefaultGameId,
-} from "@/services/lolesports";
+import { getLatestDDragonVersion } from "@/services/ddragon";
+import { getEventDetails, selectDefaultGameId } from "@/services/lolesports";
+import { startPolling } from "@/services/polling";
+import { watchGame } from "@/services/watchGame";
 import type {
   EventDetails,
   EventGame,
   EventTeam,
   LiveGameSnapshot,
 } from "@/types/lolesports";
-
-const POLL_INTERVAL_MS = 10_000;
-
-function isAbortError(error: unknown): boolean {
-  return (
-    (error instanceof DOMException && error.name === "AbortError") ||
-    (error instanceof Error && error.name === "AbortError")
-  );
-}
 
 function formatSeriesStrategy(
   strategy?: EventDetails["match"]["strategy"],
@@ -61,13 +47,11 @@ function formatSeriesStrategy(
   return `${strategy.type} ${strategy.count}`;
 }
 
-function formatSyncTime(date: Date): string {
-  return new Intl.DateTimeFormat("pt-BR", {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).format(date);
-}
+const syncTime = new Intl.DateTimeFormat("pt-BR", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
 
 function resolveSideTeams(
   eventDetails: EventDetails,
@@ -178,15 +162,16 @@ function MatchHeaderSkeleton() {
 
 export function MatchPage() {
   const { matchId } = useParams<{ matchId: string }>();
+  return matchId ? <Match key={matchId} matchId={matchId} /> : null;
+}
 
+function Match({ matchId }: { matchId: string }) {
   const [eventDetails, setEventDetails] = useState<EventDetails | null>(null);
   const [detailsLoading, setDetailsLoading] = useState<boolean>(true);
   const [detailsError, setDetailsError] = useState<string | null>(null);
   const [detailsRetryCount, setDetailsRetryCount] = useState<number>(0);
 
-  const [ddragonVersion, setDdragonVersion] = useState<string>(
-    DEFAULT_DDRAGON_VERSION,
-  );
+  const [ddragonVersion, setDdragonVersion] = useState("");
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
 
   const [snapshot, setSnapshot] = useState<LiveGameSnapshot | null>(null);
@@ -194,22 +179,10 @@ export function MatchPage() {
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<Date | null>(null);
-  const [refreshTick, setRefreshTick] = useState<number>(0);
+  const polling = useRef<ReturnType<typeof startPolling> | null>(null);
 
-  const lastLoadedGameIdRef = useRef<string | null>(null);
-
-  // Fetch event details and latest Data Dragon version once per matchId
   useEffect(() => {
-    if (!matchId) {
-      setEventDetails(null);
-      setDetailsLoading(false);
-      setDetailsError("Identificador da partida não informado.");
-      return;
-    }
-
-    const controller = new AbortController();
-    let cancelled = false;
-
+    const icons = new AbortController();
     setDetailsLoading(true);
     setDetailsError(null);
     setEventDetails(null);
@@ -217,153 +190,91 @@ export function MatchPage() {
     setSnapshot(null);
     setSnapshotError(null);
     setLastSyncedAt(null);
-    lastLoadedGameIdRef.current = null;
 
-    const loadMatchMetadata = async () => {
-      try {
-        const [details, latestVersion] = await Promise.all([
-          getEventDetails(matchId, { signal: controller.signal }),
-          getLatestDDragonVersion(controller.signal).catch(
-            () => DEFAULT_DDRAGON_VERSION,
-          ),
-        ]);
-
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-
+    const metadata = startPolling(
+      async (signal) => {
+        void getLatestDDragonVersion(icons.signal).then((version) => {
+          if (!icons.signal.aborted) setDdragonVersion(version);
+        });
+        const details = await getEventDetails(matchId, {
+          signal,
+          force: detailsRetryCount > 0,
+        });
+        signal.throwIfAborted();
+        setDetailsError(null);
         setEventDetails(details);
-        setDdragonVersion(latestVersion || DEFAULT_DDRAGON_VERSION);
         setSelectedGameId(selectDefaultGameId(details.match.games));
-      } catch (error) {
-        if (cancelled || controller.signal.aborted || isAbortError(error)) {
-          return;
-        }
+        setDetailsLoading(false);
+        return null;
+      },
+      (error) => {
         setDetailsError(
           error instanceof Error
             ? error.message
-            : "Não foi possível carregar os detalhes desta partida.",
+            : "Falha ao carregar a partida.",
         );
-      } finally {
-        if (!cancelled && !controller.signal.aborted) {
-          setDetailsLoading(false);
-        }
-      }
-    };
-
-    void loadMatchMetadata();
-
+        setDetailsLoading(false);
+      },
+    );
     return () => {
-      cancelled = true;
-      controller.abort();
+      icons.abort();
+      metadata.stop();
     };
   }, [matchId, detailsRetryCount]);
 
-  // Poll live game snapshot every 10s while game is not finished
-  useEffect(() => {
-    if (!selectedGameId) {
-      setSnapshot(null);
-      setSnapshotLoading(false);
-      setIsRefreshing(false);
-      setSnapshotError(null);
-      return;
-    }
-
-    let cancelled = false;
-    let activeController: AbortController | null = null;
-    let intervalId: number | null = null;
-
-    const isGameSwitch = lastLoadedGameIdRef.current !== selectedGameId;
-    if (isGameSwitch) {
-      setSnapshot(null);
-      setSnapshotError(null);
-      setLastSyncedAt(null);
-      setSnapshotLoading(true);
-    }
-
-    const stopPolling = () => {
-      if (intervalId !== null) {
-        window.clearInterval(intervalId);
-        intervalId = null;
-      }
-    };
-
-    const loadSnapshot = async (initialForGame: boolean) => {
-      activeController?.abort();
-      const controller = new AbortController();
-      activeController = controller;
-
-      if (initialForGame) {
-        setSnapshotLoading(true);
-      } else {
-        setIsRefreshing(true);
-      }
-
-      try {
-        const data = await getLiveGameSnapshot(selectedGameId, {
-          signal: controller.signal,
-        });
-
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-
-        lastLoadedGameIdRef.current = selectedGameId;
-        setSnapshot(data);
-        setSnapshotError(null);
-        setLastSyncedAt(new Date());
-
-        if (data?.gameState === "finished") {
-          stopPolling();
-        }
-      } catch (error) {
-        if (cancelled || controller.signal.aborted || isAbortError(error)) {
-          return;
-        }
-        setSnapshotError(
-          error instanceof Error
-            ? error.message
-            : "Falha ao sincronizar as estatísticas ao vivo.",
-        );
-      } finally {
-        if (!cancelled && !controller.signal.aborted) {
-          setSnapshotLoading(false);
-          setIsRefreshing(false);
-        }
-      }
-    };
-
-    void loadSnapshot(isGameSwitch);
-
-    intervalId = window.setInterval(() => {
-      void loadSnapshot(false);
-    }, POLL_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      stopPolling();
-      activeController?.abort();
-    };
-  }, [selectedGameId, refreshTick]);
-
-  const handleManualRefresh = useCallback(() => {
-    if (!selectedGameId) return;
-    setRefreshTick((prev) => prev + 1);
-  }, [selectedGameId]);
+  const handleManualRefresh = () => void polling.current?.refresh();
 
   const handleRetryDetails = useCallback(() => {
     setDetailsRetryCount((prev) => prev + 1);
   }, []);
 
-  const games = useMemo(
-    () => eventDetails?.match.games ?? [],
-    [eventDetails],
-  );
+  const games = useMemo(() => eventDetails?.match.games ?? [], [eventDetails]);
 
   const selectedGame = useMemo(
     () => games.find((game) => game.id === selectedGameId),
     [games, selectedGameId],
   );
+
+  const gameState = selectedGame?.state;
+  useEffect(() => {
+    if (!selectedGameId || !gameState || gameState === "unneeded") {
+      setSnapshot(null);
+      setSnapshotLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+    setSnapshot(null);
+    setLastSyncedAt(null);
+    setSnapshotError(null);
+    setSnapshotLoading(true);
+    setIsRefreshing(false);
+
+    const watcher = watchGame(matchId, selectedGameId, gameState, {
+      onEvent(event) {
+        setEventDetails(event);
+        const selected = event.match.games.find(
+          (game) => game.id === selectedGameId,
+        );
+        if (!selected || selected.state === "unneeded") {
+          setSelectedGameId(selectDefaultGameId(event.match.games));
+        }
+      },
+      onError: setSnapshotError,
+      onLoading(initial, busy) {
+        if (initial) setSnapshotLoading(busy);
+        else setIsRefreshing(busy);
+      },
+      onSnapshot(data) {
+        setSnapshot(data);
+        setLastSyncedAt(new Date());
+      },
+    });
+    polling.current = watcher;
+    return () => {
+      watcher.stop();
+      polling.current = null;
+    };
+  }, [matchId, selectedGameId, gameState]);
 
   const { blueInfo, redInfo } = useMemo(() => {
     if (!eventDetails) {
@@ -394,7 +305,7 @@ export function MatchPage() {
             {lastSyncedAt && (
               <span className="inline-flex items-center gap-1.5 text-xs tabular-nums text-muted-foreground">
                 <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                Atualizado às {formatSyncTime(lastSyncedAt)}
+                Atualizado às {syncTime.format(lastSyncedAt)}
               </span>
             )}
             <Button
@@ -471,12 +382,16 @@ export function MatchPage() {
                 </Badge>
               )}
 
-              {snapshot?.gameState === "in_game" && (
-                <Badge variant="live" className="gap-1.5">
-                  <Radio className="h-3 w-3 animate-pulse" aria-hidden="true" />
-                  Sincronização automática (10s)
-                </Badge>
-              )}
+              {snapshot?.gameState === "in_game" &&
+                gameState === "inProgress" && (
+                  <Badge variant="live" className="gap-1.5">
+                    <Radio
+                      className="h-3 w-3 animate-pulse"
+                      aria-hidden="true"
+                    />
+                    Sincronização automática (10s)
+                  </Badge>
+                )}
             </div>
 
             <div className="flex flex-col gap-1">
@@ -590,91 +505,112 @@ export function MatchPage() {
 
           {/* Live Match Scoreboard + Balanced Blue / Red Columns */}
           {snapshot && (
-            <section className="space-y-6" aria-label="Placar ao vivo">
-              <TeamSummaryBar
-                blueTeam={snapshot.blueTeam}
-                redTeam={snapshot.redTeam}
-                blueInfo={blueInfo}
-                redInfo={redInfo}
-                gameState={snapshot.gameState}
-                patchVersion={snapshot.patchVersion}
-              />
-
-              <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-                {/* Blue Side Players */}
-                <Card className="border-sky-500/25 bg-card/90">
-                  <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
-                    <div>
-                      <CardTitle className="flex items-center gap-2 text-base">
-                        <span
-                          className="h-2.5 w-2.5 rounded-full bg-sky-400"
-                          aria-hidden="true"
-                        />
-                        {blueInfo?.name || "Blue Team"}
-                      </CardTitle>
-                      <CardDescription>
-                        Lado Azul · {blueInfo?.code || "BLUE"}
-                      </CardDescription>
-                    </div>
-                    <Badge
-                      variant="outline"
-                      className="border-sky-500/40 bg-sky-500/10 tabular-nums text-sky-300"
-                    >
-                      {snapshot.blueTeam.totalKills} abates
-                    </Badge>
-                  </CardHeader>
-                  <CardContent className="space-y-2.5">
-                    {snapshot.blueTeam.players.map((player) => (
-                      <PlayerRow
-                        key={player.participantId}
-                        player={player}
-                        side="blue"
-                        ddragonVersion={ddragonVersion}
-                      />
-                    ))}
-                  </CardContent>
-                </Card>
-
-                {/* Red Side Players */}
-                <Card className="border-rose-500/25 bg-card/90">
-                  <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
-                    <div>
-                      <CardTitle className="flex items-center gap-2 text-base">
-                        <span
-                          className="h-2.5 w-2.5 rounded-full bg-rose-400"
-                          aria-hidden="true"
-                        />
-                        {redInfo?.name || "Red Team"}
-                      </CardTitle>
-                      <CardDescription>
-                        Lado Vermelho · {redInfo?.code || "RED"}
-                      </CardDescription>
-                    </div>
-                    <Badge
-                      variant="outline"
-                      className="border-rose-500/40 bg-rose-500/10 tabular-nums text-rose-300"
-                    >
-                      {snapshot.redTeam.totalKills} abates
-                    </Badge>
-                  </CardHeader>
-                  <CardContent className="space-y-2.5">
-                    {snapshot.redTeam.players.map((player) => (
-                      <PlayerRow
-                        key={player.participantId}
-                        player={player}
-                        side="red"
-                        ddragonVersion={ddragonVersion}
-                      />
-                    ))}
-                  </CardContent>
-                </Card>
-              </div>
-            </section>
+            <Scoreboard
+              snapshot={snapshot}
+              blueInfo={blueInfo}
+              redInfo={redInfo}
+              ddragonVersion={ddragonVersion}
+            />
           )}
         </>
       )}
     </div>
   );
 }
+
+const Scoreboard = memo(function Scoreboard({
+  snapshot,
+  blueInfo,
+  redInfo,
+  ddragonVersion,
+}: {
+  snapshot: LiveGameSnapshot;
+  blueInfo?: EventTeam;
+  redInfo?: EventTeam;
+  ddragonVersion: string;
+}) {
+  return (
+    <section className="space-y-6" aria-label="Placar ao vivo">
+      <TeamSummaryBar
+        blueTeam={snapshot.blueTeam}
+        redTeam={snapshot.redTeam}
+        blueInfo={blueInfo}
+        redInfo={redInfo}
+        gameState={snapshot.gameState}
+        patchVersion={snapshot.patchVersion}
+      />
+
+      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
+        {/* Blue Side Players */}
+        <Card className="border-sky-500/25 bg-card/90">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <span
+                  className="h-2.5 w-2.5 rounded-full bg-sky-400"
+                  aria-hidden="true"
+                />
+                {blueInfo?.name || "Blue Team"}
+              </CardTitle>
+              <CardDescription>
+                Lado Azul · {blueInfo?.code || "BLUE"}
+              </CardDescription>
+            </div>
+            <Badge
+              variant="outline"
+              className="border-sky-500/40 bg-sky-500/10 tabular-nums text-sky-300"
+            >
+              {snapshot.blueTeam.totalKills} abates
+            </Badge>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            {snapshot.blueTeam.players.map((player) => (
+              <PlayerRow
+                key={player.participantId}
+                player={player}
+                side="blue"
+                ddragonVersion={ddragonVersion}
+              />
+            ))}
+          </CardContent>
+        </Card>
+
+        {/* Red Side Players */}
+        <Card className="border-rose-500/25 bg-card/90">
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
+            <div>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <span
+                  className="h-2.5 w-2.5 rounded-full bg-rose-400"
+                  aria-hidden="true"
+                />
+                {redInfo?.name || "Red Team"}
+              </CardTitle>
+              <CardDescription>
+                Lado Vermelho · {redInfo?.code || "RED"}
+              </CardDescription>
+            </div>
+            <Badge
+              variant="outline"
+              className="border-rose-500/40 bg-rose-500/10 tabular-nums text-rose-300"
+            >
+              {snapshot.redTeam.totalKills} abates
+            </Badge>
+          </CardHeader>
+          <CardContent className="space-y-2.5">
+            {snapshot.redTeam.players.map((player) => (
+              <PlayerRow
+                key={player.participantId}
+                player={player}
+                side="red"
+                ddragonVersion={ddragonVersion}
+              />
+            ))}
+          </CardContent>
+        </Card>
+      </div>
+    </section>
+  );
+});
 
 export default MatchPage;

@@ -12,14 +12,12 @@ import type {
   ScheduleResult,
   TeamWindowStats,
 } from "@/types/lolesports";
+import { createCache, DAY } from "./cache";
 import { getLatestWindowTimestamp } from "@/utils/time";
 
 export const LOLESPORTS_API_KEY = "0TvQnueqKa5mxJntVWt0w4LpLfEkrV1Ta8rQBb9Z";
 export const LOLESPORTS_PERSISTED_BASE_URL =
   "https://esports-api.lolesports.com/persisted/gw";
-export const LOLESPORTS_LIVESTATS_BASE_URL =
-  "https://feed.lolesports.com/livestats/v1";
-
 const DEFAULT_LOCALE = "pt-BR";
 
 export class ApiError extends Error {
@@ -138,11 +136,20 @@ function normalizeTeam(
   };
 }
 
-export async function getSchedule(options?: {
-  pageToken?: string;
+const schedules = createCache<ScheduleResult>(12);
+const events = createCache<EventDetails>();
+
+interface RequestOptions {
   hl?: string;
   signal?: AbortSignal;
-}): Promise<ScheduleResult> {
+  force?: boolean;
+}
+
+export function getSchedule(
+  options?: RequestOptions & {
+    pageToken?: string;
+  },
+): Promise<ScheduleResult> {
   const hl = options?.hl ?? DEFAULT_LOCALE;
   const params = new URLSearchParams({ hl });
 
@@ -151,11 +158,26 @@ export async function getSchedule(options?: {
   }
 
   const url = `${LOLESPORTS_PERSISTED_BASE_URL}/getSchedule?${params.toString()}`;
+  return schedules.get(
+    url,
+    (signal) => fetchSchedule(url, signal),
+    ({ events }) =>
+      options?.pageToken && events.every((event) => event.state === "completed")
+        ? 300_000
+        : 30_000,
+    options,
+  );
+}
+
+async function fetchSchedule(
+  url: string,
+  signal: AbortSignal,
+): Promise<ScheduleResult> {
   const response = await fetch(url, {
     headers: {
       "x-api-key": LOLESPORTS_API_KEY,
     },
-    signal: options?.signal,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(18_000)]),
   });
 
   if (!response.ok) {
@@ -184,21 +206,38 @@ export async function getSchedule(options?: {
   };
 }
 
-export async function getEventDetails(
+export function getEventDetails(
   matchId: string,
-  options?: {
-    hl?: string;
-    signal?: AbortSignal;
-  },
+  options?: RequestOptions,
 ): Promise<EventDetails> {
   const hl = options?.hl ?? DEFAULT_LOCALE;
   const url = `${LOLESPORTS_PERSISTED_BASE_URL}/getEventDetails?hl=${encodeURIComponent(hl)}&id=${encodeURIComponent(matchId)}`;
 
+  return events.get(
+    url,
+    (signal) => fetchEvent(url, signal),
+    (event) => {
+      const games = event.match.games;
+      return games.some((game) => game.state === "completed") &&
+        games.every(
+          (game) => game.state === "completed" || game.state === "unneeded",
+        )
+        ? DAY
+        : 30_000;
+    },
+    options,
+  );
+}
+
+async function fetchEvent(
+  url: string,
+  signal: AbortSignal,
+): Promise<EventDetails> {
   const response = await fetch(url, {
     headers: {
       "x-api-key": LOLESPORTS_API_KEY,
     },
-    signal: options?.signal,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(18_000)]),
   });
 
   if (!response.ok) {
@@ -260,11 +299,7 @@ export function normalizeLiveSnapshot(
       blueMetadataMap,
       detailsMap,
     ),
-    redTeam: normalizeTeam(
-      lastWindowFrame.redTeam,
-      redMetadataMap,
-      detailsMap,
-    ),
+    redTeam: normalizeTeam(lastWindowFrame.redTeam, redMetadataMap, detailsMap),
   };
 }
 
@@ -288,74 +323,108 @@ export function selectDefaultGameId(games: EventGame[]): string | null {
   return firstNeededGame ? firstNeededGame.id : null;
 }
 
-async function fetchLiveWindow(
-  gameId: string,
-  startingTime: string,
-  signal?: AbortSignal,
-): Promise<LiveWindowResponse | null> {
-  const url = `${LOLESPORTS_LIVESTATS_BASE_URL}/window/${encodeURIComponent(gameId)}?startingTime=${encodeURIComponent(startingTime)}`;
-  const response = await fetch(url, { signal });
+const windows = createCache<LiveWindowResponse | null>();
+const details = createCache<LiveDetailsResponse | null>();
+const finals = createCache<LiveGameSnapshot>();
 
-  if (response.status === 204 || response.status === 404) {
-    return null;
-  }
-
-  if (!response.ok) {
+async function fetchFrame<T>(
+  url: string,
+  signal: AbortSignal,
+): Promise<T | null> {
+  const response = await fetch(url, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(18_000)]),
+  });
+  if (response.status === 204 || response.status === 404) return null;
+  if (!response.ok)
     throw new ApiError(
-      `Failed to fetch live window (HTTP ${response.status})`,
+      `Falha no feed (HTTP ${response.status})`,
       response.status,
     );
-  }
-
-  const body = await response.text();
-  if (!body.trim()) {
-    return null;
-  }
-
-  return JSON.parse(body) as LiveWindowResponse;
+  return response.json();
 }
 
-async function fetchLiveDetailsSafe(
-  gameId: string,
-  startingTime: string,
-  signal?: AbortSignal,
-): Promise<LiveDetailsResponse | null> {
-  const url = `${LOLESPORTS_LIVESTATS_BASE_URL}/details/${encodeURIComponent(gameId)}?startingTime=${encodeURIComponent(startingTime)}`;
-
-  try {
-    const response = await fetch(url, { signal });
-    if (response.status === 204 || response.status === 404 || !response.ok) {
-      return null;
-    }
-
-    const body = await response.text();
-    if (!body.trim()) {
-      return null;
-    }
-
-    return JSON.parse(body) as LiveDetailsResponse;
-  } catch {
-    return null;
-  }
+function frameUrl(kind: "window" | "details", gameId: string, time: number) {
+  return `/api/feed?kind=${kind}&id=${encodeURIComponent(gameId)}&time=${time}`;
 }
 
-export async function getLiveGameSnapshot(
-  gameId: string,
-  options?: {
-    startingTime?: string;
-    signal?: AbortSignal;
-  },
-): Promise<LiveGameSnapshot | null> {
-  const startingTime = options?.startingTime ?? getLatestWindowTimestamp();
+// These values belong to one game, including when polling is suspended.
+export function createLiveReader(gameId: string) {
+  let lastDetails: LiveDetailsResponse | null = null;
+  let nextDetailsAt = 0;
+  let offset = -30_000;
+  let previous: LiveGameSnapshot | null = null;
 
-  const [windowData, detailsData] = await Promise.all([
-    fetchLiveWindow(gameId, startingTime, options?.signal),
-    fetchLiveDetailsSafe(gameId, startingTime, options?.signal),
-  ]);
+  return async function read(
+    signal: AbortSignal,
+    completed: boolean,
+    force = false,
+    onPreview?: (snapshot: LiveGameSnapshot) => void,
+  ) {
+    const final = finals.read(gameId);
+    if (final && !force) return final;
 
-  if (!windowData) {
-    return null;
-  }
+    const now = new Date();
+    const loadWindow = (time: number) => {
+      const url = frameUrl("window", gameId, time);
+      return windows.get(
+        url,
+        (shared) => fetchFrame<LiveWindowResponse>(url, shared),
+        0,
+        { signal },
+      );
+    };
 
-  return normalizeLiveSnapshot(windowData, detailsData);
+    if (completed) offset = -60_000;
+    let time = Date.parse(getLatestWindowTimestamp(offset, now));
+    let frame = await loadWindow(time);
+    signal.throwIfAborted();
+    if (!frame?.frames.length && offset === -30_000) {
+      // Some games only publish frames with the original one-minute delay.
+      offset = -60_000;
+      time = Date.parse(getLatestWindowTimestamp(offset, now));
+      frame = await loadWindow(time);
+      signal.throwIfAborted();
+    }
+    const latest = frame?.frames.at(-1);
+    if (!frame || !latest) return null;
+
+    if (
+      previous &&
+      Date.parse(latest.rfc460Timestamp) < Date.parse(previous.timestamp)
+    ) {
+      return previous;
+    }
+    const finished = latest.gameState === "finished";
+    const unchanged =
+      previous?.timestamp === latest.rfc460Timestamp &&
+      previous?.gameState === latest.gameState;
+    const current = unchanged
+      ? previous
+      : normalizeLiveSnapshot(frame, lastDetails);
+    let snapshot = current;
+    if (force || finished || time >= nextDetailsAt) {
+      if (current && !unchanged) onPreview?.(current);
+      const url = frameUrl("details", gameId, time);
+      const fresh = await details
+        .get(url, (shared) => fetchFrame<LiveDetailsResponse>(url, shared), 0, {
+          signal,
+        })
+        .catch(() => null);
+      signal.throwIfAborted();
+      nextDetailsAt = time + 30_000;
+      const last = fresh?.frames.at(-1);
+      if (
+        fresh &&
+        last &&
+        (!lastDetails ||
+          last.rfc460Timestamp !== lastDetails.frames.at(-1)?.rfc460Timestamp)
+      ) {
+        lastDetails = fresh;
+        snapshot = normalizeLiveSnapshot(frame, fresh);
+      }
+    }
+    previous = snapshot;
+    if (snapshot && finished) finals.write(gameId, snapshot, DAY);
+    return snapshot;
+  };
 }

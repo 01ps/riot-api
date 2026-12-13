@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import csIcon from "@/components/icons/cs.svg";
 import goldIcon from "@/components/icons/gold.svg";
 import percentIcon from "@/components/icons/percent.svg";
@@ -58,7 +58,7 @@ function ChampionAvatar({
 
   return (
     <div className="relative h-12 w-12 shrink-0">
-      {!imgError && championId ? (
+      {!imgError && championId && ddragonVersion ? (
         <img
           src={getChampionIconUrl(championId, ddragonVersion)}
           alt={championId}
@@ -107,7 +107,7 @@ function ItemSlot({
     setImgError(false);
   }, [itemId, ddragonVersion]);
 
-  if (!itemId || itemId <= 0 || imgError) {
+  if (!ddragonVersion || !itemId || itemId <= 0 || imgError) {
     return (
       <div
         className="h-7 w-7 rounded-md border border-border/50 bg-muted/40"
@@ -130,10 +130,13 @@ function ItemSlot({
   );
 }
 
-export function PlayerRow({ player, side, ddragonVersion }: PlayerRowProps) {
+function PlayerRowContent({ player, side, ddragonVersion }: PlayerRowProps) {
   const clampedHp = Math.max(
     0,
-    Math.min(100, Number.isFinite(player.healthPercent) ? player.healthPercent : 0),
+    Math.min(
+      100,
+      Number.isFinite(player.healthPercent) ? player.healthPercent : 0,
+    ),
   );
   const isDead = player.maxHealth > 0 && player.currentHealth <= 0;
 
@@ -303,3 +306,16 @@ export function PlayerRow({ player, side, ddragonVersion }: PlayerRowProps) {
     </div>
   );
 }
+
+export const PlayerRow = memo(PlayerRowContent, (prev, next) => {
+  if (prev.side !== next.side || prev.ddragonVersion !== next.ddragonVersion)
+    return false;
+  const a = prev.player;
+  const b = next.player;
+  return (Object.keys(a) as (keyof NormalizedPlayer)[]).every((key) =>
+    key === "items"
+      ? a.items.length === b.items.length &&
+        a.items.every((id, i) => id === b.items[i])
+      : a[key] === b[key],
+  );
+});

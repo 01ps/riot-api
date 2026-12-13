@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
@@ -272,7 +272,78 @@ function MatchupCell({ event }: MatchupCellProps) {
   );
 }
 
+const ScheduleRow = memo(function ScheduleRow({ event }: MatchupCellProps) {
+  const statusBadge = getStatusBadgeProps(event.state);
+  return (
+    <TableRow
+      className={cn(
+        event.state === "inProgress" && "bg-primary/[0.04]",
+      )}
+    >
+      <TableCell>
+        <div className="flex items-center gap-2.5">
+          {event.league.image ? (
+            <img
+              src={event.league.image}
+              alt={event.league.name}
+              loading="lazy"
+              className="h-5 w-5 shrink-0 object-contain"
+            />
+          ) : null}
+          <div className="min-w-0">
+            <div className="truncate text-sm font-medium text-foreground">
+              {event.league.name}
+            </div>
+            {event.blockName ? (
+              <div className="truncate text-xs text-muted-foreground">
+                {event.blockName}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </TableCell>
+
+      <TableCell>
+        <MatchupCell event={event} />
+      </TableCell>
+
+      <TableCell className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
+        {formatMatchDateTime(event.startTime)}
+      </TableCell>
+
+      <TableCell>
+        <Badge variant={statusBadge.variant}>
+          {statusBadge.label}
+        </Badge>
+      </TableCell>
+
+      <TableCell className="text-right">
+        {event.match ? (
+          <Button
+            asChild
+            size="sm"
+            variant={
+              event.state === "inProgress"
+                ? "default"
+                : "outline"
+            }
+          >
+            <Link to={`/match/${event.match.id}`}>
+              Ver partida
+            </Link>
+          </Button>
+        ) : (
+          <span className="text-xs text-muted-foreground">
+            —
+          </span>
+        )}
+      </TableCell>
+    </TableRow>
+  );
+});
+
 export function GamesListPage() {
+  const forceRefresh = useRef(false);
   const [schedule, setSchedule] = useState<ScheduleResult>({
     events: [],
     pages: { older: null, newer: null },
@@ -294,8 +365,11 @@ export function GamesListPage() {
     setLoading(true);
     setError(null);
 
+    const force = forceRefresh.current;
+    forceRefresh.current = false;
     getSchedule({
       pageToken,
+      force,
       signal: controller.signal,
     })
       .then((result) => {
@@ -377,6 +451,7 @@ export function GamesListPage() {
   }
 
   function handleRefresh() {
+    forceRefresh.current = true;
     setRefreshCounter((count) => count + 1);
   }
 
@@ -610,77 +685,9 @@ export function GamesListPage() {
                     </TableCell>
                   </TableRow>
                 ) : (
-                  filteredEvents.map((event) => {
-                    const statusBadge = getStatusBadgeProps(event.state);
-
-                    return (
-                      <TableRow
-                        key={getEventKey(event)}
-                        className={cn(
-                          event.state === "inProgress" && "bg-primary/[0.04]",
-                        )}
-                      >
-                        <TableCell>
-                          <div className="flex items-center gap-2.5">
-                            {event.league.image ? (
-                              <img
-                                src={event.league.image}
-                                alt={event.league.name}
-                                loading="lazy"
-                                className="h-5 w-5 shrink-0 object-contain"
-                              />
-                            ) : null}
-                            <div className="min-w-0">
-                              <div className="truncate text-sm font-medium text-foreground">
-                                {event.league.name}
-                              </div>
-                              {event.blockName ? (
-                                <div className="truncate text-xs text-muted-foreground">
-                                  {event.blockName}
-                                </div>
-                              ) : null}
-                            </div>
-                          </div>
-                        </TableCell>
-
-                        <TableCell>
-                          <MatchupCell event={event} />
-                        </TableCell>
-
-                        <TableCell className="whitespace-nowrap font-mono text-xs tabular-nums text-muted-foreground">
-                          {formatMatchDateTime(event.startTime)}
-                        </TableCell>
-
-                        <TableCell>
-                          <Badge variant={statusBadge.variant}>
-                            {statusBadge.label}
-                          </Badge>
-                        </TableCell>
-
-                        <TableCell className="text-right">
-                          {event.match ? (
-                            <Button
-                              asChild
-                              size="sm"
-                              variant={
-                                event.state === "inProgress"
-                                  ? "default"
-                                  : "outline"
-                              }
-                            >
-                              <Link to={`/match/${event.match.id}`}>
-                                Ver partida
-                              </Link>
-                            </Button>
-                          ) : (
-                            <span className="text-xs text-muted-foreground">
-                              —
-                            </span>
-                          )}
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })
+                  filteredEvents.map((event) => (
+                    <ScheduleRow key={getEventKey(event)} event={event} />
+                  ))
                 )}
               </TableBody>
             </Table>
